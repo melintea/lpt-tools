@@ -1,0 +1,95 @@
+@startuml std_coroutine_sequence
+' Lifecycle of a lazily-started C++20 coroutine:
+'   Task<int> work() { int v = co_await some_awaitable; co_return v + 1; }
+' The caller starts it, it suspends on an awaiter, an executor resumes it,
+' and it finishes and is destroyed by the Task that owns it.
+skinparam sequenceMessageAlign left
+skinparam responseMessageBelowArrow true
+autonumber
+
+title C++20 std::coroutine lifecycle (lazy Task<int>)
+
+participant "Caller" as caller
+participant "Coroutine body\n(work())" as body
+participant "Coroutine frame\n(compiler-generated)" as frame
+participant "promise_type" as promise
+participant "Task<int>\n(return object)" as task
+participant "Awaiter" as awaiter
+participant "Executor / event loop" as exec
+
+== Call: frame setup (compiler-generated prologue) ==
+caller -> frame ** : operator new(frame size)\n(promise_type::operator new if declared;\nmay be elided by HALO)
+frame -> frame : copy / move parameters into frame
+frame -> promise ** : construct promise_type\n(type chosen by coroutine_traits<Task<int>, Args...>)
+frame -> promise : get_return_object()
+promise -> task ** : Task{ coroutine_handle<promise_type>::from_promise(*this) }
+promise --> frame : Task<int>
+frame -> promise : initial_suspend()
+promise --> frame : suspend_always
+frame -> frame : await_ready() == false\nsuspend at initial point
+frame --> caller : return Task<int>\n(body has not run yet)
+
+== Start: someone resumes the lazy coroutine ==
+caller -> task : co_await task  /  task.start()
+task -> frame : handle.resume()
+activate body
+frame -> body : run body from the start
+
+== Suspension at co_await ==
+body -> promise : await_transform(some_awaitable)\n(only if promise declares it)
+body -> awaiter ** : operator co_await()  ->  awaiter
+body -> awaiter : await_ready()
+awaiter --> body : false (result not available yet)
+body -> frame : save locals and resume point
+body -> awaiter : await_suspend(coroutine_handle<> h)
+awaiter -> exec : schedule(h) when the operation completes
+alt await_suspend returns void or true
+  awaiter --> caller : control returns to the caller / resumer
+else returns false
+  awaiter --> body : do not suspend; continue immediately
+else returns coroutine_handle<Q> other
+  awaiter --> exec : symmetric transfer: other.resume() (tail call)
+end
+deactivate body
+
+...operation in flight; the coroutine is suspended...
+
+== Resumption ==
+exec -> frame : h.resume()
+activate body
+frame -> body : jump to saved resume point
+body -> awaiter : await_resume()
+awaiter --> body : int v
+destroy awaiter
+
+== Completion ==
+body -> promise : co_return v + 1  ->  return_value(v + 1)
+note right of promise
+  If the body throws instead:
+  catch (...) { promise.unhandled_exception(); }
+end note
+body -> frame : destroy locals (reverse order)
+deactivate body
+frame -> promise : final_suspend() noexcept
+promise --> frame : awaiter (e.g. resumes the continuation\nvia symmetric transfer)
+frame -> frame : suspend at final point\nhandle.done() == true
+frame --> exec : control returns to the resumer
+
+== Result and cleanup ==
+caller -> task : get result
+task -> promise : read stored value
+promise --> task : int
+task --> caller : int
+caller -> task : ~Task()
+task -> frame : handle.destroy()
+frame -> promise !! : ~promise_type()
+frame -> frame : destroy parameter copies
+frame -> frame !! : operator delete(frame)
+destroy task
+
+note over caller, exec
+  If final_suspend() does not suspend (suspend_never), the frame is freed
+  as soon as the body finishes, and calling handle.destroy() afterwards is undefined behavior.
+end note
+
+@enduml

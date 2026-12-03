@@ -1,0 +1,237 @@
+@startuml corodebug_class
+' Class diagram of coroutine-tools-main (corostack.hpp + corodebug.cpp).
+!pragma layout smetana
+set separator none
+skinparam classAttributeIconSize 0
+hide empty members
+
+title coroutine-tools: corostack.hpp (lpt) and the corodebug.cpp demo
+
+package "corostack.hpp :: lpt" {
+
+  class "coroframe<PROMISE_T>" as coroframe <<template, CRTP base>> {
+    + _parent : PROMISE_T*
+    + _child : PROMISE_T*
+    --
+    + on_await_suspend<OTHER_PROMISE_T>(coroutine_handle<OTHER_PROMISE_T> other) : void
+    + on_await_resume() : void
+    + parent_frame() const : const n4861_frame*
+    + this_frame() const : const n4861_frame*
+    + child_frame() const : const n4861_frame*
+    + print(ostream&) const : void
+    + {static} operator<<(ostream&, const coroframe*) : ostream&
+    + {static} operator<<(ostream&, const coroframe&) : ostream&
+  }
+  note right of coroframe
+    Intrusive doubly linked list of promises
+    forming the async call stack.
+    on_await_suspend: _parent = &other.promise();
+                      other._child = this
+    on_await_resume:  _parent->_child = nullptr
+  end note
+
+  class "corostack<PROMISE_T>" as corostack <<template, awaitable>> {
+    + _ret : PROMISE_T*
+    --
+    + corostack()
+    + corostack(PROMISE_T* ret)
+    + await_ready() : bool = false
+    + await_suspend<OTHER_PROMISE_T>(coroutine_handle<OTHER_PROMISE_T> h) : coroutine_handle (h, resumes at once)
+    + await_resume() : PROMISE_T*
+    + print(ostream&) const : void
+    + {static} operator<<(ostream&, const corostack&) : ostream&
+  }
+  note right of corostack
+    co_await captures the current promise;
+    print() walks _parent and prints each
+    frame's resume pointer as a symbol.
+  end note
+
+  package "hacks" {
+    class "n4861_frame" as n4861 <<frame header layout>> {
+      + _resume : void (*)()
+      + _destroy : void (*)()
+      --
+      + print(ostream&) const : void
+      + {static} operator<<(ostream&, const n4861_frame*) : ostream&
+    }
+    note bottom of n4861
+      Overlay on coroutine_handle::address():
+      the first two words of a gcc/clang/MSVC
+      coroutine frame are resume/destroy pointers.
+    end note
+
+    class symbol {
+      + symbol(void* addr)
+    }
+
+    class "std::stacktrace_entry" as stentry <<std>> {
+      - _M_pc (gcc) / _Address (MSVC)
+    }
+
+    class "member<STUB>" as member <<template>> {
+      + {static} value : STUB::type
+    }
+    class "private_member<STUB, x>" as private_member <<template>> {
+      + {static} instance : private_member
+      + private_member()  // member<STUB>::value = x
+    }
+    class "func<STUB>" as func <<template>> {
+      + {static} ptr : STUB::type
+    }
+    class "private_method<STUB, p>" as private_method <<template>> {
+      + {static} private_method_obj : _private_method
+    }
+    class "stacktrace_entry_address" as stub <<STUB>> {
+      + using type = (pointer to private member of stacktrace_entry)
+    }
+  }
+}
+
+package "corodebug.cpp (demo)" {
+
+  class Scheduler {
+    + to_resume : coroutine_handle<>
+    + resume_value : int = -1
+    --
+    + resumeWithData(int j) : void
+  }
+
+  class promise_base {
+    + parentHandle : coroutine_handle<>
+    + selfHandle : coroutine_handle<>
+    + scheduler : Scheduler* = nullptr
+    --
+    + ~promise_base() <<virtual>>
+    + setScheduler(Scheduler& s) : void  // recurses into _child
+  }
+
+  class GetData <<awaitable>> {
+    + promise : promise_base* = nullptr
+    --
+    + await_ready() : bool = false
+    + await_suspend<P>(coroutine_handle<P> h) : void
+    + await_resume() : int
+  }
+  note bottom of GetData
+    await_suspend: walk _parent to find a scheduler,
+    copy it down the chain, then register
+    sched->to_resume = h.
+  end note
+
+  class "Async<T>" as Async <<template, task + awaitable>> {
+    + self : coroutine_handle<promise_type>
+    --
+    + Async(coroutine_handle<promise_type>)
+    + Async(Async&&)
+    + ~Async()  // self.destroy()
+    + await_ready() : bool = false
+    + await_suspend<P>(coroutine_handle<P> h_other) : coroutine_handle<promise_type>
+    + await_resume() : T
+    + setScheduler(Scheduler& s) : void
+  }
+
+  class "Async<T>::promise_type" as AsyncPromise {
+    + opt_return_value : optional<T>
+    --
+    + get_return_object() : Async
+    + initial_suspend() : suspend_always
+    + final_suspend() noexcept : ResumeCaller
+    + unhandled_exception() noexcept : void  // terminate
+    + return_value(T v) : void
+  }
+
+  class ResumeCaller <<local awaiter in final_suspend>> {
+    + p : coroutine_handle<>
+    --
+    + await_ready() : bool = false
+    + await_suspend(coroutine_handle<>) : coroutine_handle<>  // p or noop_coroutine()
+    + await_resume() : void
+  }
+
+  class "AsyncResult<T>" as AsyncResult <<template, root task>> {
+    + self : coroutine_handle<promise_type>
+    --
+    + AsyncResult(coroutine_handle<promise_type>)
+    + AsyncResult(AsyncResult&&)
+    + ~AsyncResult()  // self.destroy()
+    + result() : T
+  }
+
+  class "AsyncResult<T>::promise_type" as AsyncResultPromise {
+    + result : optional<T>
+    --
+    + get_return_object() : AsyncResult
+    + initial_suspend() : suspend_never
+    + final_suspend() noexcept : suspend_always
+    + unhandled_exception() noexcept : void  // terminate
+    + return_value(T val) : void
+  }
+
+  class WrappedInt {
+    + i : int
+  }
+
+  class "<<coroutines>>" as funcs <<free functions>> {
+    + spawn_task<T>(Scheduler&, Async<T>) : AsyncResult<T>
+    + inner_function(int) : Async<int>
+    + inner_ready() : Async<int>
+    + middle_function(int) : Async<WrappedInt>
+    + outer_function(int) : Async<int>
+    + main() : int
+  }
+}
+
+package "<coroutine> (std)" {
+  class "coroutine_handle<P>" as handle <<std>>
+  class suspend_always <<std>>
+  class suspend_never <<std>>
+  class noop_coroutine <<std>>
+}
+
+class "corostack.natvis" as natvis <<MSVC visualizer>> {
+  Type promise_base:
+    self = selfHandle
+    Async Call Stack = LinkedListItems(head this, next _parent)
+}
+
+' --- lpt relationships ---
+coroframe "1" o-- "0..1" coroframe : _parent / _child
+coroframe ..> n4861 : reinterpret_cast\n(handle.address())
+corostack ..> coroframe : walks _parent
+corostack ..> n4861 : prints
+n4861 ..> symbol : symbol(_resume)
+symbol --|> stentry : gcc / MSVC only\n(clang: empty stub)
+symbol ..> member : writes private address
+private_member ..> member : sets value at\nstatic init
+private_member ..> stub
+stub ..> stentry
+private_method --|> func
+
+' --- demo relationships ---
+promise_base --|> coroframe : CRTP\ncoroframe<promise_base>
+promise_base --> Scheduler : scheduler
+AsyncPromise --|> promise_base
+AsyncResultPromise --|> promise_base
+Async +-- AsyncPromise
+AsyncResult +-- AsyncResultPromise
+AsyncPromise +-- ResumeCaller
+Async *-- handle : self (owns frame)
+AsyncResult *-- handle : self (owns frame)
+Async ..> coroframe : on_await_suspend()\non_await_resume()
+AsyncPromise ..> suspend_always
+AsyncPromise ..> ResumeCaller : final_suspend()
+ResumeCaller ..> noop_coroutine : if no parent
+AsyncResultPromise ..> suspend_never
+AsyncResultPromise ..> suspend_always
+GetData --> promise_base : promise
+GetData ..> Scheduler : registers to_resume
+Scheduler --> handle : to_resume
+funcs ..> Async
+funcs ..> AsyncResult
+funcs ..> GetData : co_await
+funcs ..> corostack : co_await
+funcs ..> WrappedInt
+natvis ..> promise_base : visualizes
+
+@enduml

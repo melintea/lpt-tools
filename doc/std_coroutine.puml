@@ -1,0 +1,152 @@
+@startuml std_coroutine
+' Class diagram of the C++20 <coroutine> library and the user-supplied
+' types the compiler expects (promise_type, awaitable/awaiter, return object).
+!pragma layout smetana
+skinparam classAttributeIconSize 0
+skinparam linetype ortho
+hide empty members
+
+title C++20 std::coroutine: library types and compiler customization points
+
+package "<coroutine> (standard library)" {
+
+  class "coroutine_traits<R, Args...>" as coroutine_traits <<template>> {
+    + using promise_type = R::promise_type
+    --
+    Customization point: maps a coroutine's
+    signature to its promise type.
+    Specializable by users.
+  }
+
+  class "coroutine_handle<void>" as handle_void <<template specialization>> {
+    + coroutine_handle() noexcept
+    + coroutine_handle(nullptr_t) noexcept
+    + {static} from_address(void* addr) : coroutine_handle
+    + address() const noexcept : void*
+    + operator bool() const noexcept
+    + done() const : bool
+    + operator()() const : void
+    + resume() const : void
+    + destroy() const : void
+  }
+
+  class "coroutine_handle<Promise>" as handle_promise <<template>> {
+    + {static} from_promise(Promise& p) : coroutine_handle
+    + {static} from_address(void* addr) : coroutine_handle
+    + promise() const : Promise&
+    + operator coroutine_handle<>() const noexcept
+    + address() const noexcept : void*
+    + operator bool() const noexcept
+    + done() const : bool
+    + resume() const : void
+    + destroy() const : void
+  }
+
+  class "coroutine_handle<noop_coroutine_promise>" as noop_handle <<noop_coroutine_handle>> {
+    + operator bool() const noexcept : true
+    + done() const noexcept : false
+    + resume() const noexcept : no-op
+    + destroy() const noexcept : no-op
+    + promise() const noexcept : noop_coroutine_promise&
+    + address() const noexcept : void*
+  }
+
+  class noop_coroutine_promise {
+  }
+
+  class suspend_always {
+    + await_ready() const noexcept : bool = false
+    + await_suspend(coroutine_handle<>) const noexcept : void
+    + await_resume() const noexcept : void
+  }
+
+  class suspend_never {
+    + await_ready() const noexcept : bool = true
+    + await_suspend(coroutine_handle<>) const noexcept : void
+    + await_resume() const noexcept : void
+  }
+
+  class "hash<coroutine_handle<P>>" as handle_hash <<template specialization>> {
+    + operator()(coroutine_handle<P>) const noexcept : size_t
+  }
+
+  class "<<free functions>>" as free_fns <<utility>> {
+    + noop_coroutine() noexcept : noop_coroutine_handle
+    + operator==(coroutine_handle<>, coroutine_handle<>) : bool
+    + operator<=>(coroutine_handle<>, coroutine_handle<>) : strong_ordering
+  }
+}
+
+package "User-defined (compiler-required shapes)" {
+
+  class "Task / Generator<T>" as return_object <<coroutine return type>> {
+    - handle : coroutine_handle<promise_type>
+    --
+    Owns the coroutine frame;
+    typically destroy()s it in its destructor.
+  }
+
+  class promise_type <<concept: Promise>> {
+    + get_return_object() : ReturnObject
+    + initial_suspend() : Awaitable
+    + final_suspend() noexcept : Awaitable
+    + unhandled_exception() : void
+    .. exactly one of ..
+    + return_value(T v) : void
+    + return_void() : void
+    .. optional ..
+    + yield_value(T v) : Awaitable
+    + await_transform(E expr) : Awaitable
+    + {static} get_return_object_on_allocation_failure() : ReturnObject
+    + operator new(size_t, Args...) : void*
+    + operator delete(void*, size_t) : void
+  }
+
+  class Awaitable <<concept: Awaitable>> {
+    .. obtained from co_await expr via ..
+    promise.await_transform(expr) (optional)
+    then operator co_await() (member or free, optional)
+  }
+
+  class Awaiter <<concept: Awaiter>> {
+    + await_ready() : bool
+    + await_suspend(coroutine_handle<P> h) : void | bool | coroutine_handle<Q>
+    + await_resume() : T
+  }
+
+  class "Coroutine frame" as frame <<compiler-generated>> {
+    - promise : promise_type
+    - {field} parameters (copied / moved)
+    - locals live across suspension points
+    - suspension-point index
+    - resume / destroy function pointers
+  }
+}
+
+' --- relationships ---
+handle_promise .up.> handle_void : implicit conversion\n(type-erased view)
+noop_handle .up.|> handle_promise : specialization of
+noop_handle --> noop_coroutine_promise : promise()
+free_fns ..> noop_handle : creates
+handle_hash ..> handle_promise : hashes
+
+coroutine_traits ..> promise_type : selects
+
+return_object *-- handle_promise : holds
+handle_promise --> frame : points to
+frame *-- promise_type : contains
+promise_type ..> return_object : get_return_object()
+
+promise_type ..> Awaitable : initial_suspend()\nfinal_suspend()\nyield_value()\nawait_transform()
+Awaitable ..> Awaiter : operator co_await()
+suspend_always ..|> Awaiter
+suspend_never ..|> Awaiter
+Awaiter ..> handle_void : await_suspend(h)\n(may resume / symmetric transfer)
+
+note bottom of frame
+  Allocated by the compiler (operator new, possibly elided via HALO).
+  Freed by coroutine_handle::destroy() or on flowing off final_suspend
+  when final_suspend() does not suspend.
+end note
+
+@enduml

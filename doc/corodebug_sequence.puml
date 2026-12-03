@@ -1,0 +1,120 @@
+@startuml corodebug_sequence
+' Runtime sequence of corodebug.cpp main().
+' Each coroutine participant stands for its frame + promise.
+skinparam sequenceMessageAlign left
+skinparam responseMessageBelowArrow true
+autonumber
+
+title corodebug.cpp: main() -> spawn_task -> outer -> middle -> inner (result 42)
+
+participant "main()" as main
+participant "Scheduler\nsched" as sched
+participant "spawn_task\nAsyncResult<int>::promise_type" as spawn
+participant "outer_function(11)\nAsync<int>::promise_type" as outer
+participant "middle_function(11)\nAsync<WrappedInt>::promise_type" as middle
+participant "inner_function(11)\nAsync<int>::promise_type" as inner
+participant "inner_ready()\nAsync<int>::promise_type" as ready
+participant "GetData" as getdata
+participant "lpt::corostack" as corostack
+
+== Build the lazy root task ==
+main -> outer ** : outer_function(11)
+outer -> outer : get_return_object(): Async<int> my_task\ninitial_suspend(): suspend_always
+outer --> main : my_task (body not started)
+main -> sched ** : Scheduler sched
+
+== spawn_task: eager root coroutine ==
+main -> spawn ** : spawn_task(sched, std::move(my_task))\n(Async moved into the frame parameter)
+spawn -> spawn : get_return_object(): AsyncResult<int>\ninitial_suspend(): suspend_never -> body runs now
+spawn -> outer : task.setScheduler(sched)\n-> promise_base::setScheduler: scheduler = &sched\n(_child is null, nothing to recurse into)
+spawn -> outer : co_await task: Async::await_ready() = false
+spawn -> outer : Async::await_suspend(spawn handle)\non_await_suspend: outer._parent = spawn, spawn._child = outer\nparentHandle = spawn, selfHandle = outer
+outer -> outer : return self -> symmetric transfer, outer body starts
+activate outer
+
+== Descend the async call stack ==
+outer -> middle ** : middle_function(11) (initial_suspend: suspend_always)
+outer -> middle : co_await: await_suspend(outer handle)\nlink middle._parent = outer, outer._child = middle\nsymmetric transfer to middle
+deactivate outer
+activate middle
+middle -> inner ** : inner_function(11) (initial_suspend: suspend_always)
+middle -> inner : co_await: await_suspend(middle handle)\nlink inner._parent = middle, middle._child = inner\nsymmetric transfer to inner
+deactivate middle
+activate inner
+
+== inner suspends waiting for data ==
+inner -> getdata ** : co_await GetData{}
+inner -> getdata : await_ready() = false
+inner -> getdata : await_suspend(inner handle)
+getdata -> getdata : walk inner -> middle -> outer via _parent\nfirst scheduler found on outer
+getdata -> inner : propagate: inner.scheduler = &sched
+getdata -> middle : propagate: middle.scheduler = &sched
+getdata -> sched : to_resume = inner handle
+getdata --> spawn : returns void -> inner suspends;\nthe symmetric-transfer chain unwinds
+deactivate inner
+spawn --> main : spawn_task returns AsyncResult<int> async_result\n(spawn, outer, middle, inner are all suspended)
+
+== Scheduler resumes the innermost coroutine ==
+main -> sched : resumeWithData(2)
+sched -> sched : resume_value = 2\nh = exchange(to_resume, {})
+sched -> inner : h.resume()
+activate inner
+inner -> getdata : await_resume()
+getdata --> inner : promise->scheduler->resume_value = 2
+destroy getdata
+
+inner -> corostack ** : co_await lpt::corostack<Async<int>::promise_type>{}
+inner -> corostack : await_suspend(h): _ret = &inner promise; return h\n(resumes inner at once)
+corostack --> inner : await_resume(): inner promise*
+destroy corostack
+inner -> inner : cout << lpt::corostack(callstack)
+note right of inner
+  print() walks _parent:
+  inner -> middle -> outer -> spawn_task.
+  Each frame is read as hacks::n4861_frame and
+  its _resume pointer is printed via hacks::symbol
+  (std::stacktrace_entry with a patched private address).
+end note
+
+== Unwind: each final_suspend transfers to its parent ==
+inner -> inner : co_return 11 + 2 -> return_value(13)\nfinal_suspend(): ResumeCaller{ parentHandle = middle }
+inner -> middle : ResumeCaller::await_suspend -> symmetric transfer to middle
+deactivate inner
+activate middle
+middle -> inner : Async::await_resume(): on_await_resume() (middle._child = null)\nreturns 13
+middle -> inner !! : temporary Async<int> destroyed -> handle.destroy()
+
+middle -> ready ** : co_await inner_ready()
+middle -> ready : await_suspend: link, symmetric transfer
+activate ready
+ready -> ready : co_return 3 -> return_value(3)\nfinal_suspend -> transfer to middle
+ready --> middle : await_resume() = 3
+deactivate ready
+middle -> ready !! : temporary Async<int> destroyed
+
+middle -> middle : co_return WrappedInt{ 13 * 3 = 39 }\nfinal_suspend(): ResumeCaller{ outer }
+middle -> outer : symmetric transfer to outer
+deactivate middle
+activate outer
+outer -> middle : Async::await_resume(): unlink, returns WrappedInt{39}
+outer -> middle !! : temporary Async<WrappedInt> destroyed
+outer -> outer : co_return 39 + 3 -> return_value(42)\nfinal_suspend(): ResumeCaller{ spawn }
+outer -> spawn : symmetric transfer to spawn_task
+deactivate outer
+activate spawn
+spawn -> outer : Async::await_resume(): unlink, returns 42
+spawn -> spawn : co_return 42 -> AsyncResult promise.return_value(42)\nfinal_suspend(): suspend_always
+spawn --> sched : suspended at final point; h.resume() returns
+deactivate spawn
+sched --> main : resumeWithData returns
+
+== Result and teardown ==
+main -> spawn : async_result.result()
+spawn --> main : 42
+main -> spawn !! : ~AsyncResult(): self.destroy()
+spawn -> outer !! : frame parameter Async<int> task destroyed\n-> ~Async(): outer handle.destroy()
+note over main, outer
+  my_task in main() was moved-from (null handle), so its ~Async() does nothing.
+end note
+
+@enduml
